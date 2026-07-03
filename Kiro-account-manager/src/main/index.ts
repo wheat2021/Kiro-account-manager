@@ -4844,8 +4844,12 @@ app.whenReady().then(async () => {
     }
   })
 
-  // IPC: 切换账号到 Kiro CLI - 写入凭证到 SQLite 数据库
-  // kiro-cli 使用 ~/.local/share/kiro-cli/data.sqlite3 中的 auth_kv 表
+  // IPC: 切换账号到 Kiro CLI - 写入凭证到 SQLite 数据库（macOS 同时写入 Keychain）
+  // kiro-cli 认证优先级（macOS）：Keychain > SQLite
+  // kiro-cli SQLite 路径：
+  //   Windows: %LOCALAPPDATA%\kiro-cli\data.sqlite3
+  //   macOS:   ~/Library/Application Support/kiro-cli/data.sqlite3
+  //   Linux:   ~/.local/share/kiro-cli/data.sqlite3
   ipcMain.handle('switch-account-cli', async (_event, credentials: {
     accessToken: string
     refreshToken: string
@@ -4855,6 +4859,7 @@ app.whenReady().then(async () => {
     profileArn?: string
     provider?: string
     scopes?: string[]
+    startUrl?: string
   }) => {
     const os = await import('os')
     const path = await import('path')
@@ -4868,7 +4873,8 @@ app.whenReady().then(async () => {
         region = 'us-east-1',
         profileArn,
         provider,
-        scopes
+        scopes,
+        startUrl = 'https://view.awsapps.com/start'
       } = credentials
       let { accessToken } = credentials
 
@@ -4885,12 +4891,12 @@ app.whenReady().then(async () => {
         }
       }
 
-      // kiro-cli SQLite 数据库路径
-      // Windows: %LOCALAPPDATA%\kiro-cli\data.sqlite3
-      // macOS/Linux: ~/.local/share/kiro-cli/data.sqlite3
+      // kiro-cli SQLite 数据库路径（按平台区分）
       const dataDir = process.platform === 'win32'
         ? path.join(os.homedir(), 'AppData', 'Local', 'kiro-cli')
-        : path.join(os.homedir(), '.local', 'share', 'kiro-cli')
+        : process.platform === 'darwin'
+          ? path.join(os.homedir(), 'Library', 'Application Support', 'kiro-cli')
+          : path.join(os.homedir(), '.local', 'share', 'kiro-cli')
       await mkdir(dataDir, { recursive: true })
       const dbPath = path.join(dataDir, 'data.sqlite3')
 
@@ -4908,7 +4914,15 @@ app.whenReady().then(async () => {
         region
       })
 
+      // kiro-cli 要求的 Scopes 默认值
+      const KIRO_CLI_SCOPES = [
+        'codewhisperer:completions',
+        'codewhisperer:analysis',
+        'codewhisperer:conversations'
+      ]
+
       // 构建 token JSON（snake_case 字段名，与 kiro-cli Rust 结构一致）
+      // 注意：oauth_flow 是 kiro-cli Rust 结构体的必填字段，SQLite 和 Keychain 都必须包含
       const expiresAt = new Date(Date.now() + 3600 * 1000).toISOString()
       const tokenData: Record<string, unknown> = {
         access_token: accessToken,
@@ -4916,11 +4930,16 @@ app.whenReady().then(async () => {
         expires_at: expiresAt,
         region
       }
+      if (!isSocial) {
+        // BuilderId / IdC：补充 kiro-cli 必填的额外字段
+        tokenData.start_url = startUrl
+        tokenData.oauth_flow = 'PKCE'
+        tokenData.scopes = scopes ?? KIRO_CLI_SCOPES
+      }
       // profileArn 仅在解析出有效值时附加，BuilderId 等不带（避免 kiro-cli 拿占位符 ARN 调 REST 触发 403）
       if (resolvedProfileArn) {
         tokenData.profile_arn = resolvedProfileArn
       }
-      if (scopes) tokenData.scopes = scopes
 
       // 使用 sqlite3 命令行操作（跨平台兼容，无需原生模块编译）
       const { execFileSync } = await import('child_process')
@@ -4974,6 +4993,61 @@ app.whenReady().then(async () => {
 
       console.log(`[Switch CLI] Token saved to SQLite key: ${preferredTokenKey}`)
       console.log(`[Switch CLI] Account switched successfully in ${dbPath}`)
+
+      // macOS: kiro-cli 优先从 Keychain 读取 token，必须同步更新
+      if (process.platform === 'darwin') {
+        try {
+          // Keychain token 与 SQLite 内容相同（字段已包含 oauth_flow 等必填字段）
+          const keychainTokenData: Record<string, unknown> = {
+            access_token: accessToken,
+            expires_at: expiresAt,
+            refresh_token: refreshToken,
+            region
+          }
+          if (!isSocial) {
+            // BuilderId / IdC 携带额外字段
+            keychainTokenData.start_url = startUrl
+            keychainTokenData.oauth_flow = 'PKCE'
+            keychainTokenData.scopes = scopes ?? KIRO_CLI_SCOPES
+          }
+
+          execFileSync('/usr/bin/security', [
+            'add-generic-password', '-U',
+            '-a', '',
+            '-s', preferredTokenKey,
+            '-w', JSON.stringify(keychainTokenData)
+          ], { timeout: 5000 })
+          console.log(`[Switch CLI] Keychain updated: ${preferredTokenKey}`)
+
+          // 清除其他类型的旧 token（如从 social 切到 IdC）
+          const cliTokenKeysAll = ['kirocli:social:token', 'kirocli:odic:token', 'codewhisperer:odic:token']
+          for (const key of cliTokenKeysAll) {
+            if (key !== preferredTokenKey) {
+              try {
+                execFileSync('/usr/bin/security', ['delete-generic-password', '-s', key], { timeout: 5000 })
+              } catch {
+                // 条目不存在时忽略
+              }
+            }
+          }
+
+          // device-registration 同步到 Keychain（仅 IdC 登录）
+          if (clientId && clientSecret && !isSocial) {
+            const keychainRegData = { client_id: clientId, client_secret: clientSecret, region }
+            execFileSync('/usr/bin/security', [
+              'add-generic-password', '-U',
+              '-a', '',
+              '-s', preferredRegKey,
+              '-w', JSON.stringify(keychainRegData)
+            ], { timeout: 5000 })
+            console.log(`[Switch CLI] Keychain updated: ${preferredRegKey}`)
+          }
+        } catch (keychainError) {
+          // Keychain 更新失败不影响 SQLite 已写入的结果，记录警告继续
+          console.warn('[Switch CLI] Keychain update failed (non-fatal):', keychainError)
+        }
+      }
+
       return { success: true, dbPath }
     } catch (error) {
       console.error('[Switch CLI] Error:', error)
